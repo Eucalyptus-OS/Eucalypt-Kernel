@@ -12,7 +12,10 @@
 #define PAGE_DISABLE_CACHE (0x1 << 4)
 #define PAGE_ACCESSED (0x1 << 5)
 #define PAGE_DIRTY (0x1 << 6)
+#define PAGE_PAT (1ULL << 7)
 #define PAGE_NXE (1ULL << 63) // execute-disable (No-eXecute) bit in the upper entry half
+#define PAGE_CACHE_MASK (PAGE_WRITE_THROUGH | PAGE_DISABLE_CACHE | PAGE_PAT) // 4 KiB leaf cache-index bits
+#define PAGE_CACHE_WC PAGE_CACHE_MASK // selects PAT entry 7, configured as WC during boot
 
 #define KERNEL_STACK_REGION 0xFFFFFE0000000000UL // fixed higher-half slot reserved for each process's kernel stack
 

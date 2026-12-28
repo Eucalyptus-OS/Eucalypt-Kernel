@@ -175,36 +175,79 @@ static void hcf() {
 	}
 }
 
-// Kernel entry point, entered via the Limine boot protocol.
-void kmain() {
-	if (LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision) == false) {
-		hcf();
-	}
+// Configure PAT entry 7 as write-combining before installing framebuffer PTEs.
+static bool setup_framebuffer_pat() {
+    uint32_t eax, ebx, ecx, edx;
+    asm volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                            : "a"(1), "c"(0));
+    if (!(edx & (1u << 16))) {
+        return false;
+    }
 
-	if (framebuffer_request.response == NULL
-		|| framebuffer_request.response->framebuffer_count < 1) {
-		hcf();
-	}
+    uint32_t pat_low, pat_high;
+    asm volatile ("rdmsr" : "=a"(pat_low), "=d"(pat_high) : "c"(0x277));
+    uint64_t pat = ((uint64_t)pat_high << 32) | pat_low;
+    pat = (pat & ~(0xFFULL << 56)) | (0x01ULL << 56); // PAT memory type 1 is WC
 
-	gdt_init();
-	syscall_setup();
+    uint64_t cr4;
+    asm volatile ("mov %%cr4, %0" : "=r"(cr4));
+    if (cr4 & (1ULL << 7)) {
+        uint64_t cr4_without_pge = cr4 & ~(1ULL << 7);
+        asm volatile ("mov %0, %%cr4" : : "r"(cr4_without_pge) : "memory");
+    }
+
+    asm volatile ("wbinvd" ::: "memory");
+    asm volatile ("wrmsr" : : "c"(0x277), "a"((uint32_t)pat),
+                            "d"((uint32_t)(pat >> 32)) : "memory");
+    asm volatile ("wbinvd" ::: "memory");
+
+    uint64_t cr3;
+    asm volatile ("mov %%cr3, %0" : "=r"(cr3));
+    asm volatile ("mov %0, %%cr3" : : "r"(cr3) : "memory");
+    if (cr4 & (1ULL << 7)) {
+        asm volatile ("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    }
+    return true;
+}
+
+static bool validate_boot_requests() {
+    return LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)
+        && framebuffer_request.response != NULL
+        && framebuffer_request.response->framebuffer_count > 0;
+}
+
+static bool initialize_memory() {
 	hhdm_init(hhdm_request.response->offset);
 	frame_init(memmap_request.response);
-	paging_init(memmap_request.response, executable_request.response);
+    if (!setup_framebuffer_pat()) {
+        print("PAT is unavailable; cannot configure framebuffer write-combining\n");
+        return false;
+    }
+	if (paging_init(memmap_request.response, executable_request.response)) {
+        print("paging initialization failed\n");
+        return false;
+    }
 	vmm_init();
+    return true;
+}
+
+static void initialize_platform() {
 	idt_init();
 	acpi_parse_tables();
 	apic_init();
+}
+
+static void initialize_devices() {
 	ahci_init();
 	drive_map_init();
-    vfs_init();    
+    vfs_init();
     devfs_init();
     tty_init(putchar);
     input_init();
     usb_init();
+}
 
-    enable_sse();
-
+static void boot_initramfs() {
     if (module_request.response != NULL
         && module_request.response->module_count > 0) {
         // The first module is the initramfs; /ram holds it, /home uses ramfs.
@@ -217,9 +260,26 @@ void kmain() {
     } else {
         print("no Limine modules loaded\n");
     }
+}
 
-	// All subsystems are up: enable interrupts before idling.
-	asm volatile ("sti");
+// Kernel entry point, organized by boot stage.
+void kmain() {
+    if (!validate_boot_requests()) {
+        hcf();
+    }
 
-	hcf();
+    gdt_init();
+    syscall_setup();
+    if (!initialize_memory()) {
+        hcf();
+    }
+    initialize_platform();
+    initialize_devices();
+    enable_sse();
+    boot_initramfs();
+
+    // All subsystems are up: enable interrupts before idling.
+    asm volatile ("sti");
+
+    hcf();
 }
