@@ -1,14 +1,18 @@
 #include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
 #include <logging/print.h>
 #include <multitasking/thread.h>
 #include <multitasking/proc.h>
 #include <multitasking/sched.h>
-#include <apic.h>
 
 extern void switch_task(struct tcb *t);
 
+extern volatile uint64_t system_ticks;
+
 // The thread currently executing (or the next to run) on this CPU.
 struct tcb *current_tcb = NULL;
+
 
 // Confirm p is still linked into the live process list before using it.
 static int proc_in_list(struct pcb *p) {
@@ -129,23 +133,15 @@ void schedule() {
     asm volatile ("push %0; popfq" :: "r"(flags));
 }
 
-// Return the thread that currently owns the CPU.
-struct tcb *sched_current_thread() {
-    if (!current_tcb) {
-        print("Couldn't get the current TCB\n");
-        return NULL;
-    }
-    /* TEST: print("Current TCB\nTID: %d\n", current_tcb->tid); */
+// Return the thread that currently owns the CPU (NULL before scheduler starts).
+struct tcb *sched_current_thread(void) {
     return current_tcb;
 }
 
 // Return the process that owns the currently running thread.
-struct pcb *sched_current_proc() {
-    if (!current_tcb || !current_tcb->parent) {
-        print("Couldn't get the current PCB\n");
+struct pcb *sched_current_proc(void) {
+    if (!current_tcb)
         return NULL;
-    }
-
     return current_tcb->parent;
 }
 

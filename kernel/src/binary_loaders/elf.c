@@ -105,7 +105,7 @@ uint64_t elf64_parse(int fd, uintptr_t cr3, struct elf64_load_info *info) {
                         kfree(ph);
                         return 0;
                     }
-                    if (vfs_read(fd, (uint8_t *)dst + dst_off, copy) != copy) {
+                    if ((uint64_t)vfs_read(fd, (uint8_t *)dst + dst_off, copy) != copy) {
                         kfree(ph);
                         return 0;
                     }

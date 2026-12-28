@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+# Distro top-level manages these deps; this is a compatibility stub.
+if [ -d freestanding-c-hdrs/include ] && [ -d cc-runtime/src ] && [ -d limine-protocol/include ]; then
+  exit 0
+fi
+echo "Missing kernel dependencies. From Eucalypt-Kernel/kernel run the distro top-level make, or clone:" >&2
+echo "  git clone https://github.com/osdev0/freestanding-c-hdrs.git freestanding-c-hdrs" >&2
+echo "  git clone https://github.com/osdev0/cc-runtime.git cc-runtime" >&2
+echo "  git clone https://github.com/Limine-Bootloader/limine-protocol.git limine-protocol" >&2
+exit 1

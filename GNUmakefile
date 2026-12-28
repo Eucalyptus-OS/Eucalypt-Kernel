@@ -15,9 +15,13 @@ override IMAGE_NAME := eucalypt
 USERLAND_DIR ?= ../eucalypt-userland
 USERSPACE_TAR := $(USERLAND_DIR)/userspace.tar
 
+# Only require the userspace archive for targets that package the ISO/HDD.
+# This allows building the kernel alone (e.g. from the distro top-level).
+_NEEDS_USERSPACE := $(filter all all-hdd run run-hdd run-x86_64 run-hdd-x86_64 run-aarch64 run-hdd-aarch64 run-riscv64 run-hdd-riscv64 run-loongarch64 run-hdd-loongarch64 run-bios run-hdd-bios $(IMAGE_NAME).iso $(IMAGE_NAME).hdd,$(or $(MAKECMDGOALS),all))
+ifneq ($(_NEEDS_USERSPACE),)
 ifeq ($(wildcard $(USERSPACE_TAR)),)
-    # Clear hint instead of a bare "No rule to make target" failure.
     $(error Userland archive $(USERSPACE_TAR) not found -- make create_archive in $(USERLAND_DIR) first)
+endif
 endif
 
 # Toolchain for building the 'limine' executable for the host.
