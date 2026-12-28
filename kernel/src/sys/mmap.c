@@ -15,8 +15,8 @@
 // Mask off the page-table-entry flags, leaving only the physical frame address
 #define MMAP_ADDR_MASK 0x000FFFFFFFFFF000ULL
 
-// Walk the 4-level page tables for va and return its mapped physical frame (0 if unmapped)
-static uintptr_t mmap_page_frame(uint64_t *pml4_phys, uintptr_t va) {
+// Walk the 4-level page tables for va and return its leaf entry (0 if unmapped)
+static uint64_t mmap_page_entry(uint64_t *pml4_phys, uintptr_t va) {
     uint64_t *pml4 = (uint64_t *)phys_to_virt((uintptr_t)pml4_phys);
     uint64_t i4 = (va >> 39) & 0x1FF;
     if (!(pml4[i4] & PAGE_PRESENT)) return 0;
@@ -30,7 +30,7 @@ static uintptr_t mmap_page_frame(uint64_t *pml4_phys, uintptr_t va) {
     uint64_t i1 = (va >> 12) & 0x1FF;
     uint64_t e = pml1[i1];
     if (!(e & PAGE_PRESENT)) return 0;
-    return e & MMAP_ADDR_MASK;
+    return e;
 }
 
 // Map memory in the caller's address space: shared device mmap or anonymous zeroed pages
@@ -91,6 +91,7 @@ intptr_t sys_mmap(uintptr_t addr, size_t len, int prot, int flags, int fd, off_t
         // Permissions: always present+user, writable only when requested
         uint64_t f = PAGE_PRESENT | PAGE_USER;
         if (prot & PROT_WRITE) f |= PAGE_WRITABLE;
+        if (dev->mmap_kind == DEVMAP_FB) f |= PAGE_CACHE_WC;
 
         // Identity-map the backing frames into the user's space
         for (size_t i = 0; i < pages; i++) {
@@ -224,9 +225,11 @@ int sys_mprotect(uintptr_t addr, size_t len, int prot) {
 
     // Re-map every present frame with the new flags (no-op for pages still unmapped)
     for (uintptr_t va = start; va < end; va += PAGE_SIZE) {
-        uintptr_t frame = mmap_page_frame((uint64_t *)p->addr_space, va);
-        if (frame) {
-            paging_map_page((uint64_t *)p->addr_space, (void *)va, frame, f);
+        uint64_t entry = mmap_page_entry((uint64_t *)p->addr_space, va);
+        if (entry & PAGE_PRESENT) {
+            uintptr_t frame = entry & MMAP_ADDR_MASK;
+            paging_map_page((uint64_t *)p->addr_space, (void *)va, frame,
+                            f | (entry & PAGE_CACHE_MASK));
         }
     }
 

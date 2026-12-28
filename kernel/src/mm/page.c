@@ -13,20 +13,9 @@ extern volatile struct limine_framebuffer_request framebuffer_request;
 #define PAGE_PRESENT 0x1
 #define PAGE_WRITABLE (0x1 << 1)
 #define PAGE_USER (0x1 << 2)
-#define PAGE_WRITE_THROUGH (0x1 << 3)
-#define PAGE_DISABLE_CACHE (0x1 << 4)
 #define PAGE_ACCESSED (0x1 << 5)
 #define PAGE_DIRTY (0x1 << 6)
 #define PAGE_NXE (1ULL << 63)
-
-#define PAT0 (0)
-#define PAT1 (ENTRY_FLAG_WRITETHROUGH)
-#define PAT2 (ENTRY_FLAG_DISABLECACHE)
-#define PAT3 (ENTRY_FLAG_DISABLECACHE | ENTRY_FLAG_WRITETHROUGH)
-#define PAT4(PAT_FLAG) (PAT_FLAG)
-#define PAT5(PAT_FLAG) ((PAT_FLAG) | ENTRY_FLAG_WRITETHROUGH)
-#define PAT6(PAT_FLAG) ((PAT_FLAG) | ENTRY_FLAG_DISABLECACHE)
-#define PAT7(PAT_FLAG) ((PAT_FLAG) | ENTRY_FLAG_DISABLECACHE | ENTRY_FLAG_WRITETHROUGH)
 
 #define GET_PAGE_OFFSET(addr) ((addr) & 0xFFF)
 
@@ -356,7 +345,7 @@ static uint8_t map_framebuffer(uint64_t *pml4) {
         if (paging_map_page(pml4,
                              (void *)(fb_virt_start + off),
                              fb_phys_start + off,
-                             PAGE_WRITABLE | PAGE_WRITE_THROUGH | PAGE_DISABLE_CACHE | (1ULL << 7) | PAGE_NXE)) {
+                             PAGE_WRITABLE | PAGE_CACHE_WC | PAGE_NXE)) {
             return 1;
         }
     }
