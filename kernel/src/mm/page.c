@@ -356,7 +356,7 @@ static uint8_t map_framebuffer(uint64_t *pml4) {
         if (paging_map_page(pml4,
                              (void *)(fb_virt_start + off),
                              fb_phys_start + off,
-                             PAGE_WRITABLE | PAGE_NXE)) {
+                             PAGE_WRITABLE | PAGE_WRITE_THROUGH | PAGE_DISABLE_CACHE | (1ULL << 7) | PAGE_NXE)) {
             return 1;
         }
     }
