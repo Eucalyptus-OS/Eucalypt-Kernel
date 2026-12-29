@@ -1,6 +1,6 @@
 #pragma once
 
-int enabled;
+extern int enabled;
 
 // Low-level backend; callers should use the print() macro below.
 void print_impl(const char *file, const char *caller, int line, const char *fmt, ...);
