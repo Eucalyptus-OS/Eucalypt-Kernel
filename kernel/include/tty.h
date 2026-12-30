@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <stdbool.h>
 
 // POSIX termios mode flags (subset used by this kernel).
 #define ICRNL   0x0100
@@ -27,6 +28,10 @@
 // ioctl request codes for reading/setting the foreground process group.
 #define TIOCGPGRP 0x540F
 #define TIOCSPGRP 0x5410
+
+// Suppress the kernel console's framebuffer blits while a graphical desktop
+// owns the display. Arg is 1 to enter graphics mode, 0 to return to text mode.
+#define TIOCSGRAPHICS 0x540B
 
 // Kernel-side termios; control chars are stored in the POSIX order.
 typedef struct {
@@ -73,6 +78,9 @@ struct tty {
     uint32_t   max_rows;
     uint32_t   origin_x;
     uint32_t   origin_y;
+    uint32_t   dirty_row_start;
+    uint32_t   dirty_row_end;
+    bool       has_dirty;
 
     // ANSI escape parser state; esc_param[] holds up to 4 numeric arguments.
     uint8_t    esc_state;
@@ -117,3 +125,5 @@ int32_t tty_read(tty_t *tty, uint8_t *buf, uint32_t count);
 int tty_getattr(tty_t *tty, struct termios_user *u);
 int tty_setattr(tty_t *tty, const struct termios_user *u);
 int tty_getinfo(tty_t *tty, struct ttyinfo *info); // Report grid rows/cols.
+void pty_init(void);
+tty_t *pty_slave(void);

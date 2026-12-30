@@ -15,6 +15,7 @@
 #include <multitasking/proc.h>
 #include <fs/vfs.h>
 #include <fs/pipe.h>
+#include <fs/unix_socket.h>
 #include <logging/print.h>
 
 #define MAX_DRIVES  254                     // capacity of the mount table
@@ -113,12 +114,13 @@ static void vfs_file_unref(vfs_file_t *file) {
         file->ref_count--;
 
     if (file->ref_count == 0) {
+        vfs_node_t *node = file->node;
         if (file->node && file->node->type == VFS_NODE_PIPE && file->node->priv) {
             pipe_t *p = (pipe_t *)file->node->priv;
-            if ((int)file->offset == 0) {       // pipe ends discriminate via offset: 0 = read side
+            if (file->node->ops && file->node->ops->read) {
                 if (p->readers > 0) p->readers--;
                 pipe_wake_writers(p);
-            } else {                            // nonzero offset marks the write side
+            } else {
                 if (p->writers > 0) p->writers--;
                 pipe_wake_readers(p);
             }
@@ -126,9 +128,11 @@ static void vfs_file_unref(vfs_file_t *file) {
                 pipe_destroy(p);                // both ends closed: reclaim the pipe
             }
         }
-        if (file->node && file->node->ref_count > 0)
-            file->node->ref_count--;
+        if (node && node->ref_count > 0)
+            node->ref_count--;
         kfree(file);
+        if (node && node->type == VFS_NODE_SOCKET && node->ref_count == 0)
+            unix_socket_close_node(node);
     }
 }
 
@@ -157,6 +161,7 @@ vfs_node_t *vfs_node_alloc(const char *name, uint32_t type) {
         case VFS_NODE_DIR:  node->mode = S_IFDIR | 0755; break;
         case VFS_NODE_DEV:  node->mode = S_IFCHR | 0600; break;
         case VFS_NODE_SYMLINK: node->mode = S_IFLNK | 0777; break;
+        case VFS_NODE_SOCKET: node->mode = S_IFSOCK | 0777; break;
         default:            node->mode = S_IFREG | 0644; break;
     }
     return node;
@@ -958,7 +963,11 @@ ssize_t read(int fd, void *buf, size_t count) {
     }
 
     if (!node->ops || !node->ops->read) { errno = EBADF; return -1; }
-    ssize_t n = node->ops->read(node, buf, count, file->offset);
+    ssize_t n;
+    if ((file->flags & O_NONBLOCK) && node->ops->read_nb)
+        n = node->ops->read_nb(node, buf, count, file->offset);
+    else
+        n = node->ops->read(node, buf, count, file->offset);
     if (n > 0) file->offset += n;
     return n;
 }

@@ -25,6 +25,7 @@ typedef struct pipe {
 pipe_t *pipe_create(void);
 void pipe_destroy(pipe_t *p);
 ssize_t pipe_read(pipe_t *p, void *buf, size_t count);
+ssize_t pipe_read_nb(pipe_t *p, void *buf, size_t count);
 ssize_t pipe_write(pipe_t *p, const void *buf, size_t count);
 void pipe_wake_readers(pipe_t *p);
 void pipe_wake_writers(pipe_t *p);

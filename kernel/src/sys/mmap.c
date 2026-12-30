@@ -73,7 +73,10 @@ intptr_t sys_mmap(uintptr_t addr, size_t len, int prot, int flags, int fd, off_t
             fb_info_t *fb = (fb_info_t *)dev->priv;
             if (fb->phys == 0) return -EINVAL;
             phys_base = fb->phys;
-            dev_size  = fb->size;
+            // mmap maps whole pages. Callers (e.g. Linux fb clients) round their
+            // mapping length up to PAGE_SIZE, so allow mapping the final partial
+            // page when pitch*height isn't itself a page multiple.
+            dev_size  = (fb->size + PAGE_SIZE - 1) & ~((size_t)PAGE_SIZE - 1);
         }
 
         size_t pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;

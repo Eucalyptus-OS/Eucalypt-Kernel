@@ -1,4 +1,5 @@
 #include <fs/pipe.h>
+#include <fs/vfs.h>
 #include <mm/heap.h>
 #include <multitasking/sched.h>
 #include <multitasking/thread.h>
@@ -48,7 +49,10 @@ ssize_t pipe_read(pipe_t *p, void *buf, size_t count) {
     while (n < count) {
         uint8_t c;
         if (!pipe_pop(p, &c)) {
-            if (n > 0) return (ssize_t)n;
+            if (n > 0) {
+                pipe_wake_writers(p);
+                return (ssize_t)n;
+            }
             if (p->writers == 0) return 0;                 // all write ends closed: EOF
             p->read_waiter = current_tcb;                  // no data yet: sleep until a writer pushes
             block_current();
@@ -57,7 +61,34 @@ ssize_t pipe_read(pipe_t *p, void *buf, size_t count) {
         out[n++] = c;
         if (c == '\n') break;                              // line-buffered reads stop at a newline
     }
+    if (n > 0)
+        pipe_wake_writers(p);
     return (ssize_t)n;
+}
+
+// Nonblocking read for consumers that poll a pipe from an event loop.
+ssize_t pipe_read_nb(pipe_t *p, void *buf, size_t count) {
+    if (!p || (!buf && count)) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    uint8_t *out = (uint8_t *)buf;
+    size_t n = 0;
+    while (n < count && pipe_pop(p, &out[n])) {
+        n++;
+        if (out[n - 1] == '\n')
+            break;
+    }
+    if (n > 0) {
+        pipe_wake_writers(p);
+        return (ssize_t)n;
+    }
+    if (p->writers == 0)
+        return 0;
+
+    errno = EAGAIN;
+    return -1;
 }
 
 // Write |count| bytes; blocks when full and raises SIGPIPE if readers are gone

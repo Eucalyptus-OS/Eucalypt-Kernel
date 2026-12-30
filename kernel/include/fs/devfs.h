@@ -43,12 +43,18 @@ typedef struct {
 // Framebuffer geometry for /dev/fb0 reads/writes and ioctl
 typedef struct {
     uint32_t *addr;
-    size_t    size;
+    size_t    size;         // byte span of the framebuffer (pitch * height)
     uintptr_t phys;
     uint64_t  width;
     uint64_t  height;
-    uint64_t  pitch;
+    uint64_t  pitch;        // bytes per row (may exceed width * bpp/8)
     uint32_t  bpp;
+    uint8_t   red_mask_size;
+    uint8_t   red_mask_shift;
+    uint8_t   green_mask_size;
+    uint8_t   green_mask_shift;
+    uint8_t   blue_mask_size;
+    uint8_t   blue_mask_shift;
 } fb_info_t;
 
 // --- Shared memory regions (/dev/shm) ---------------------------------------

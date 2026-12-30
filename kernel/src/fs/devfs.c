@@ -11,6 +11,7 @@
 #include <storage/disk_writer.h>
 #include <fs/vfs.h>
 #include <fs/devfs.h>
+#include <abi/fb.h>
 #include <input/keyboard.h>
 
 #define DEV_BLOCK_SIZE 512
@@ -28,6 +29,7 @@ static vfs_node_t  *devfs_root      = NULL;
 
 static vfs_node_t *devfs_lookup(vfs_node_t *dir, const char *name);
 static int         devfs_readdir(vfs_node_t *dir, uint32_t index, vfs_dirent_t *out);
+static vfs_node_ops_t dev_node_ops;
 
 static vfs_node_ops_t devfs_dir_ops = {
     .read    = NULL,
@@ -40,6 +42,76 @@ static vfs_node_ops_t devfs_dir_ops = {
 };
 
 static vfs_node_t *devfs_lookup(vfs_node_t *dir, const char *name);
+
+static const char *devfs_find_slash(const char *name) {
+    while (*name && *name != '/')
+        name++;
+    return *name ? name : NULL;
+}
+
+static int devfs_valid_name(const char *name) {
+    if (!name || !*name)
+        return 0;
+
+    size_t path_len = strlen(name);
+    if (path_len >= MAX_NAME)
+        return 0;
+
+    size_t segment_len = 0;
+    for (const char *p = name; ; p++) {
+        if (*p == '/' || *p == '\0') {
+            if (segment_len == 0 || segment_len >= MAX_NAME)
+                return 0;
+            if (segment_len == 1 && p[-1] == '.')
+                return 0;
+            if (segment_len == 2 && p[-1] == '.' && p[-2] == '.')
+                return 0;
+            if (*p == '\0')
+                return 1;
+            segment_len = 0;
+        } else {
+            segment_len++;
+        }
+    }
+}
+
+static vfs_node_t *devfs_parent_for_name(const char *path, char *leaf, int create_dirs) {
+    if (!devfs_root || !devfs_valid_name(path))
+        return NULL;
+
+    vfs_node_t *parent = devfs_root;
+    const char *component = path;
+    for (;;) {
+        const char *slash = devfs_find_slash(component);
+        size_t length;
+        if (slash)
+            length = (size_t)(slash - component);
+        else
+            length = strlen(component);
+        char name[MAX_NAME];
+        memcpy(name, component, length);
+        name[length] = '\0';
+
+        if (!slash) {
+            memcpy(leaf, name, length + 1);
+            return parent;
+        }
+
+        vfs_node_t *child = vfs_node_find_child_pub(parent, name);
+        if (!child && create_dirs) {
+            child = vfs_node_alloc_pub(name, VFS_NODE_DIR);
+            if (!child)
+                return NULL;
+            child->ops = &devfs_dir_ops;
+            vfs_node_link_child_pub(parent, child);
+        }
+        if (!child || child->type != VFS_NODE_DIR)
+            return NULL;
+
+        parent = child;
+        component = slash + 1;
+    }
+}
 
 // Sector-backed read: bounce each partially-aligned range through a scratch frame
 static ssize_t blockdev_read(devfs_dev_t *dev, void *buf, size_t size, off_t offset) {
@@ -139,19 +211,25 @@ static vfs_node_ops_t dev_node_ops = {
     .rmdir   = NULL,
 };
 
-// Lazily create and cache a dev node the first time /dev/<name> is looked up
+// Resolve a device component beneath either /dev or one of its subdirectories.
 static vfs_node_t *devfs_lookup(vfs_node_t *dir, const char *name) {
-    (void)dir;
-    for (uint8_t i = 0; i < devfs_dev_count; i++) {
-        if (strcmp(devfs_devs[i].name, name) == 0) {
-            vfs_node_t *existing = vfs_node_find_child_pub(devfs_root, name);
-            if (existing) return existing;
+    if (!dir || !name || devfs_find_slash(name))
+        return NULL;
 
-            vfs_node_t *node = vfs_node_alloc_pub(name, VFS_NODE_DEV);
-            if (!node) return NULL;
+    vfs_node_t *existing = vfs_node_find_child_pub(dir, name);
+    if (existing)
+        return existing;
+
+    for (uint8_t i = 0; i < devfs_dev_count; i++) {
+        char leaf[MAX_NAME];
+        vfs_node_t *parent = devfs_parent_for_name(devfs_devs[i].name, leaf, 0);
+        if (parent == dir && strcmp(leaf, name) == 0) {
+            vfs_node_t *node = vfs_node_alloc_pub(leaf, VFS_NODE_DEV);
+            if (!node)
+                return NULL;
             node->ops  = &dev_node_ops;
             node->priv = &devfs_devs[i];
-            vfs_node_link_child_pub(devfs_root, node);
+            vfs_node_link_child_pub(dir, node);
             return node;
         }
     }
@@ -160,14 +238,23 @@ static vfs_node_t *devfs_lookup(vfs_node_t *dir, const char *name) {
 
 // Fill a dirent for the index-th registered device
 static int devfs_readdir(vfs_node_t *dir, uint32_t index, vfs_dirent_t *out) {
-    (void)dir;
-    if (index >= devfs_dev_count) return -1;
-    size_t nlen = strlen(devfs_devs[index].name);
+    if (!dir || !out)
+        return -1;
+
+    vfs_node_t *child = dir->children;
+    while (child && index > 0) {
+        child = child->next;
+        index--;
+    }
+    if (!child)
+        return -1;
+
+    size_t nlen = strlen(child->name);
     if (nlen >= MAX_NAME) nlen = MAX_NAME - 1;
-    memcpy(out->d_name, devfs_devs[index].name, nlen);
+    memcpy(out->d_name, child->name, nlen);
     out->d_name[nlen] = '\0';
-    out->d_type = VFS_NODE_DEV;
-    out->d_ino  = 0;
+    out->d_type = child->type;
+    out->d_ino  = child->ino;
     return 0;
 }
 
@@ -254,41 +341,89 @@ static ssize_t fb_write(devfs_dev_t *dev, const void *buf, size_t count) {
     return (ssize_t)count;
 }
 
-struct fb_info_user {
-    uint64_t width;
-    uint64_t height;
-    uint64_t pitch;
-    uint32_t bpp;
-    uint32_t pad;
-};
-
-// fb0 ioctl: return framebuffer geometry to userspace under request 0x4600
+// /dev/fb0 ioctls: Linux-compatible <linux/fb.h> ABI (see <abi/fb.h>).
+// Clients query both FBIOGET_FSCREENINFO (pitch/smem_len) and
+// FBIOGET_VSCREENINFO (resolution/bpp/color masks) to learn how to draw.
 static int fb_ioctl(devfs_dev_t *dev, unsigned long req, void *arg) {
     (void)dev;
-    if (req == 0x4600) {
-        fb_info_t *fb = (fb_info_t *)dev->priv;
-        struct fb_info_user info;
-        info.width = fb->width;
-        info.height = fb->height;
-        info.pitch = fb->pitch;
-        info.bpp = fb->bpp;
-        info.pad = 0;
-        memcpy(arg, &info, sizeof(info));
+    if (!arg) return -EINVAL;
+
+    if (req == FBIOGET_VSCREENINFO) {
+        struct fb_var_screeninfo var;
+        memset(&var, 0, sizeof(var));
+
+        var.xres          = (uint32_t)g_fb.width;
+        var.yres          = (uint32_t)g_fb.height;
+        var.xres_virtual  = (uint32_t)g_fb.width;
+        var.yres_virtual  = (uint32_t)g_fb.height;
+        var.xoffset       = 0;
+        var.yoffset       = 0;
+
+        var.bits_per_pixel = g_fb.bpp;
+        var.grayscale      = 0;
+
+        var.red.offset     = g_fb.red_mask_shift;
+        var.red.length     = g_fb.red_mask_size;
+        var.green.offset   = g_fb.green_mask_shift;
+        var.green.length   = g_fb.green_mask_size;
+        var.blue.offset    = g_fb.blue_mask_shift;
+        var.blue.length    = g_fb.blue_mask_size;
+        var.transp.offset  = 0;
+        var.transp.length  = 0; // opaque framebuffer, no alpha channel
+
+        var.nonstd         = 0;
+        var.activate       = FB_ACTIVATE_NOW;
+        var.height         = 0; // physical size in mm unknown
+        var.width          = 0;
+        var.vmode          = FB_VMODE_NONINTERLACED;
+
+        memcpy(arg, &var, sizeof(var));
         return 0;
     }
-    return -1;
+
+    if (req == FBIOGET_FSCREENINFO) {
+        struct fb_fix_screeninfo fix;
+        memset(&fix, 0, sizeof(fix));
+
+        memcpy(fix.id, "EucalyptFB", 10);
+        fix.smem_start    = (uint64_t)g_fb.phys;
+        fix.smem_len      = (uint32_t)g_fb.size;
+        fix.type          = FB_TYPE_PACKED_PIXELS;
+        fix.type_aux      = 0;
+        fix.visual        = (g_fb.bpp >= 16) ? FB_VISUAL_TRUECOLOR : FB_VISUAL_PSEUDOCOLOR;
+        fix.xpanstep      = 0;
+        fix.ypanstep      = 0;
+        fix.ywrapstep     = 0;
+        fix.line_length   = (uint32_t)g_fb.pitch;
+        fix.mmio_start    = 0;
+        fix.mmio_len      = 0;
+        fix.accel         = FB_ACCEL_NONE;
+
+        memcpy(arg, &fix, sizeof(fix));
+        return 0;
+    }
+
+    // Unsupported request (modesetting, hardware palette, etc.): Linux reports
+    // ENOTTY, which mlibc's ioctl() wrapper turns into -1 with errno = ENOTTY.
+    return -ENOTTY;
 }
 
 // Add a character device to the devfs table and publish a /dev node for it
 int devfs_register(const char *name, ssize_t (*read)(devfs_dev_t *, void *, size_t),
                    ssize_t (*write)(devfs_dev_t *, const void *, size_t), void *priv) {
-    if (devfs_dev_count >= DEVFS_MAX_DEVS) return -1;
+    if (!devfs_root || devfs_dev_count >= DEVFS_MAX_DEVS || !devfs_valid_name(name))
+        return -1;
+    if (devfs_get(name))
+        return -1;
+
+    char leaf[MAX_NAME];
+    vfs_node_t *parent = devfs_parent_for_name(name, leaf, 1);
+    if (!parent || vfs_node_find_child_pub(parent, leaf))
+        return -1;
 
     devfs_dev_t *dev = &devfs_devs[devfs_dev_count];
     size_t nlen = strlen(name);
-    if (nlen >= MAX_NAME) nlen = MAX_NAME - 1;
-    memcpy(dev->name, name, nlen);
-    dev->name[nlen] = '\0';
+    memcpy(dev->name, name, nlen + 1);
     dev->read  = read;
     dev->write = write;
     dev->ioctl = NULL;
@@ -296,12 +431,12 @@ int devfs_register(const char *name, ssize_t (*read)(devfs_dev_t *, void *, size
     dev->is_block = 0;
     dev->mmap_kind = DEVMAP_NONE;
 
-    vfs_node_t *node = vfs_node_alloc_pub(name, VFS_NODE_DEV);
-    if (node) {
-        node->ops  = &dev_node_ops;
-        node->priv = dev;
-        vfs_node_link_child_pub(devfs_root, node);
-    }
+    vfs_node_t *node = vfs_node_alloc_pub(leaf, VFS_NODE_DEV);
+    if (!node)
+        return -1;
+    node->ops  = &dev_node_ops;
+    node->priv = dev;
+    vfs_node_link_child_pub(parent, node);
 
     devfs_dev_count++;
     return 0;
@@ -339,13 +474,22 @@ int devfs_resolve_drive(const char *path, uint8_t *drive_number) {
 int devfs_unregister(const char *name) {
     for (uint8_t i = 0; i < devfs_dev_count; i++) {
         if (strcmp(devfs_devs[i].name, name) == 0) {
-            vfs_node_t *node = vfs_node_find_child_pub(devfs_root, name);
+            char leaf[MAX_NAME];
+            vfs_node_t *parent = devfs_parent_for_name(name, leaf, 0);
+            vfs_node_t *node = parent ? vfs_node_find_child_pub(parent, leaf) : NULL;
             if (node) {
-                vfs_node_unlink_child_pub(devfs_root, node);
+                vfs_node_unlink_child_pub(parent, node);
                 kfree(node);
             }
-            for (uint8_t j = i; j < devfs_dev_count - 1; j++)
+            for (uint8_t j = i; j < devfs_dev_count - 1; j++) {
                 devfs_devs[j] = devfs_devs[j + 1];
+                char moved_leaf[MAX_NAME];
+                vfs_node_t *moved_parent = devfs_parent_for_name(devfs_devs[j].name, moved_leaf, 0);
+                vfs_node_t *moved_node = moved_parent ?
+                        vfs_node_find_child_pub(moved_parent, moved_leaf) : NULL;
+                if (moved_node)
+                    moved_node->priv = &devfs_devs[j];
+            }
             devfs_dev_count--;
             return 0;
         }
@@ -355,6 +499,8 @@ int devfs_unregister(const char *name) {
 
 // Linear scan for a registered device by name
 devfs_dev_t *devfs_get(const char *name) {
+    if (!name)
+        return NULL;
     for (uint8_t i = 0; i < devfs_dev_count; i++) {
         if (strcmp(devfs_devs[i].name, name) == 0)
             return &devfs_devs[i];
@@ -389,12 +535,18 @@ void devfs_init() {
 
     struct limine_framebuffer *lfb = framebuffer_request.response->framebuffers[0];
     g_fb.addr = (uint32_t *)lfb->address;
-    g_fb.size = lfb->width * lfb->height * (lfb->bpp / 8);
+    g_fb.size = lfb->pitch * lfb->height;
     g_fb.phys = virt_to_phys((void *)lfb->address);
     g_fb.width = lfb->width;
     g_fb.height = lfb->height;
     g_fb.pitch = lfb->pitch;
     g_fb.bpp = lfb->bpp;
+    g_fb.red_mask_size   = lfb->red_mask_size;
+    g_fb.red_mask_shift  = lfb->red_mask_shift;
+    g_fb.green_mask_size = lfb->green_mask_size;
+    g_fb.green_mask_shift = lfb->green_mask_shift;
+    g_fb.blue_mask_size  = lfb->blue_mask_size;
+    g_fb.blue_mask_shift = lfb->blue_mask_shift;
     devfs_register("fb0", fb_read, fb_write, &g_fb);
     devfs_get("fb0")->ioctl = fb_ioctl;
     devfs_get("fb0")->mmap_kind = DEVMAP_FB;

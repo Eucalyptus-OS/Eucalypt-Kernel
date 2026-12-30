@@ -261,6 +261,7 @@ void _exit(uint64_t exit_code) {
 pid_t fork() {
     struct pcb *p = sched_current_proc();
     if (!p) {
+        errno = ESRCH;
         return -1;
     }
 
@@ -276,9 +277,13 @@ pid_t fork() {
         if (kstack) {
             free_kernel_stack(kstack);
         }
+        if (address_space) {
+            paging_destroy_address_space(address_space);
+        }
         if (cfpu) {
             kfree(cfpu);
         }
+        errno = ENOMEM;
         return -1;
     }
     // Snapshot the parent's FPU state so the child starts with a clean copy
@@ -306,7 +311,20 @@ pid_t fork() {
     // Deep-copy the mmap region list so child and parent track mappings independently
     for (struct mmap_region *r = p->mmaps; r; r = r->next) {
         struct mmap_region *nr = (struct mmap_region *)kmalloc(sizeof(struct mmap_region));
-        if (!nr) break;
+        if (!nr) {
+            while (cp->mmaps) {
+                struct mmap_region *next = cp->mmaps->next;
+                kfree(cp->mmaps);
+                cp->mmaps = next;
+            }
+            paging_destroy_address_space(cp->addr_space);
+            free_kernel_stack(kstack);
+            kfree(cfpu);
+            kfree(ct);
+            kfree(cp);
+            errno = ENOMEM;
+            return -1;
+        }
         nr->base = r->base;
         nr->len = r->len;
         nr->prot = r->prot;
@@ -475,6 +493,7 @@ int execve(const char *path, char *const argv[], char *const envp[]) {
 int pause() {
     struct pcb *p = sched_current_proc();
     if (!p) {
+        errno = ESRCH;
         return -1;
     }
 
@@ -490,6 +509,7 @@ int pause() {
 
     current_tcb->state = Ready;
 
+    errno = EINTR;
     return -1;
 }
 

@@ -7,10 +7,12 @@
 #include <multitasking/sched.h>
 #include <multitasking/thread.h>
 #include <abi/errno.h>
+#include <logging/print.h>
 #include <input/evdev.h>
 
 // Number of input_event records each device ring can hold.
 #define EVDEV_RING_SIZE 64
+#define MICE_PACKET_SIZE 4
 
 // The evdev devices this kernel exposes: event0 (keyboard) and event1 (mouse).
 #define EVDEV_NUM_DEVICES 2
@@ -45,10 +47,23 @@ struct evdev_dev {
     struct tcb *waiter;      // thread blocked in this device's read
 };
 
+struct mice_compat_dev {
+    uint8_t packets[EVDEV_RING_SIZE][MICE_PACKET_SIZE];
+    uint32_t head;
+    uint32_t tail;
+    uint32_t count;
+    struct tcb *waiter;
+    int32_t dx;
+    int32_t dy;
+    int32_t wheel;
+    uint8_t buttons;
+};
+
 static struct evdev_dev g_devices[EVDEV_NUM_DEVICES] = {
     { .name = "Eucalypt PS/2 Keyboard", .product = 0x0001 },
     { .name = "Eucalypt PS/2 Mouse",    .product = 0x0002 },
 };
+static struct mice_compat_dev g_mice;
 
 // Keyboard auto-repeat detection state (only meaningful for EVDEV_KBD).
 static uint8_t g_prev_ext;
@@ -94,6 +109,64 @@ static uint16_t evdev_scancode_to_key(uint8_t key) {
     return 0;
 }
 
+static int8_t clamp_mouse_delta(int32_t *value) {
+    int32_t out = *value;
+    if (out > 127)
+        out = 127;
+    else if (out < -127)
+        out = -127;
+    *value -= out;
+    return (int8_t)out;
+}
+
+static void mice_compat_emit(uint16_t type, uint16_t code, int32_t value) {
+    if (type == EV_REL) {
+        if (code == REL_X)
+            g_mice.dx += value;
+        else if (code == REL_Y)
+            g_mice.dy -= value;
+        else if (code == REL_WHEEL)
+            g_mice.wheel += value;
+        return;
+    }
+
+    if (type == EV_KEY) {
+        if (code == BTN_LEFT)
+            g_mice.buttons = (uint8_t)((g_mice.buttons & ~1u) | (value ? 1u : 0u));
+        else if (code == BTN_RIGHT)
+            g_mice.buttons = (uint8_t)((g_mice.buttons & ~2u) | (value ? 2u : 0u));
+        else if (code == BTN_MIDDLE)
+            g_mice.buttons = (uint8_t)((g_mice.buttons & ~4u) | (value ? 4u : 0u));
+        return;
+    }
+
+    if (type != EV_SYN || code != SYN_REPORT)
+        return;
+
+    uint8_t packet[MICE_PACKET_SIZE];
+    int8_t dx = clamp_mouse_delta(&g_mice.dx);
+    int8_t dy = clamp_mouse_delta(&g_mice.dy);
+    int8_t wheel = clamp_mouse_delta(&g_mice.wheel);
+    packet[0] = (uint8_t)(0x08 | (g_mice.buttons & 0x07));
+    if (dx < 0)
+        packet[0] |= 0x10;
+    if (dy < 0)
+        packet[0] |= 0x20;
+    packet[1] = (uint8_t)dx;
+    packet[2] = (uint8_t)dy;
+    packet[3] = (uint8_t)wheel;
+
+    if (g_mice.count < EVDEV_RING_SIZE) {
+        memcpy(g_mice.packets[g_mice.tail], packet, sizeof(packet));
+        g_mice.tail = (g_mice.tail + 1) % EVDEV_RING_SIZE;
+        g_mice.count++;
+    }
+    if (g_mice.waiter) {
+        unblock(g_mice.waiter);
+        g_mice.waiter = NULL;
+    }
+}
+
 // Stamp one event with the current time and publish it to the device ring,
 // waking any blocked reader. Runs in an IRQ handler.
 void evdev_emit(uint32_t dev, uint16_t type, uint16_t code, int32_t value) {
@@ -119,6 +192,9 @@ void evdev_emit(uint32_t dev, uint16_t type, uint16_t code, int32_t value) {
         unblock(d->waiter);
         d->waiter = NULL;
     }
+
+    if (dev == EVDEV_MSE)
+        mice_compat_emit(type, code, value);
 }
 
 // Keyboard ISR hook: emit an EV_MSC + EV_KEY + EV_SYN packet per event.
@@ -249,6 +325,60 @@ static int evdev_ioctl(devfs_dev_t *dev, unsigned long req, void *arg) {
     return -1;
 }
 
+static ssize_t mice_read_packet(devfs_dev_t *dev, void *buf, size_t count) {
+    (void)dev;
+
+    if (!buf || count < MICE_PACKET_SIZE) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    for (;;) {
+        asm volatile ("cli");
+        if (g_mice.count > 0) {
+            memcpy(buf, g_mice.packets[g_mice.head], MICE_PACKET_SIZE);
+            g_mice.head = (g_mice.head + 1) % EVDEV_RING_SIZE;
+            g_mice.count--;
+            asm volatile ("sti");
+            return MICE_PACKET_SIZE;
+        }
+
+        struct pcb *p = current_tcb ? current_tcb->parent : NULL;
+        if (p && (p->sigstate.pending & ~p->sigstate.blocked)) {
+            asm volatile ("sti");
+            errno = EINTR;
+            return -1;
+        }
+        if (!current_tcb) {
+            asm volatile ("sti");
+            return 0;
+        }
+        g_mice.waiter = current_tcb;
+        block_current();
+    }
+}
+
+static ssize_t mice_read_packet_nb(devfs_dev_t *dev, void *buf, size_t count) {
+    (void)dev;
+    if (!buf || count < MICE_PACKET_SIZE) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    asm volatile ("cli");
+    if (g_mice.count == 0) {
+        asm volatile ("sti");
+        errno = EAGAIN;
+        return -1;
+    }
+
+    memcpy(buf, g_mice.packets[g_mice.head], MICE_PACKET_SIZE);
+    g_mice.head = (g_mice.head + 1) % EVDEV_RING_SIZE;
+    g_mice.count--;
+    asm volatile ("sti");
+    return MICE_PACKET_SIZE;
+}
+
 void evdev_init() {
     static const char *devnames[EVDEV_NUM_DEVICES] = { "event0", "event1" };
     for (int i = 0; i < EVDEV_NUM_DEVICES; i++) {
@@ -260,4 +390,14 @@ void evdev_init() {
             dev->read_nb = evdev_read_nb;
         }
     }
+    if (devfs_register("input/mice", mice_read_packet, NULL, NULL) != 0) {
+        print("evdev: failed to register /dev/input/mice\n");
+        return;
+    }
+    devfs_dev_t *mice = devfs_get("input/mice");
+    if (!mice) {
+        print("evdev: registered /dev/input/mice without a device record\n");
+        return;
+    }
+    mice->read_nb = mice_read_packet_nb;
 }

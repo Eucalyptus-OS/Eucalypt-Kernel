@@ -26,6 +26,7 @@
 #include <input/input.h>
 #include <tty.h>
 #include <usb/usb.h>
+#include <networking/rtl8168.h>
 
 extern void putchar(tty_t *tty, char c);
 extern void jump_to_user(uint64_t entry, uint64_t stack);
@@ -243,8 +244,10 @@ static void initialize_devices() {
     vfs_init();
     devfs_init();
     tty_init(putchar);
+    pty_init();
     input_init();
     usb_init();
+    rtl8168_init();
 }
 
 static void boot_initramfs() {

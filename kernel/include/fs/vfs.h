@@ -28,6 +28,7 @@ typedef long off_t;
 #define VFS_NODE_MOUNTPOINT 3
 #define VFS_NODE_SYMLINK 4
 #define VFS_NODE_PIPE 5
+#define VFS_NODE_SOCKET 6
 
 #define STDIN_FILENO 0
 #define STDOUT_FILENO 1
@@ -81,6 +82,7 @@ typedef struct {
     int (*truncate)(struct vfs_node *node, off_t length);   // resize |node| to |length| bytes
     int (*symlink)(struct vfs_node *dir, const char *name, const char *target);   // create symlink |name| -> |target|
     ssize_t (*readlink)(struct vfs_node *node, char *buf, size_t bufsiz);   // read a symlink's target
+    ssize_t (*read_nb)(struct vfs_node *node, void *buf, size_t count, off_t offset);
 } vfs_node_ops_t;
 
 typedef struct vfs_node {

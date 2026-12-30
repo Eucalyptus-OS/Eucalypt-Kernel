@@ -56,10 +56,19 @@
 #define SYS_GETPGID          52
 #define SYS_GETPGRP          53
 #define SYS_REBOOT           54
+#define SYS_FTRUNCATE        55
 #define SYS_NANOSLEEP        56
+#define SYS_MKDIR            57
+#define SYS_RMDIR            58
+#define SYS_SOCKET           59
+#define SYS_BIND             60
+#define SYS_LISTEN           61
+#define SYS_ACCEPT           62
+#define SYS_CONNECT          63
+#define SYS_PSELECT           64
 
 // One past the highest syscall number: usable as a table size or bounds check
-#define SYS_MAX             57
+#define SYS_MAX             65
 
 // Commands for SYS_REBOOT, matching Linux's reboot(2) argument
 #define RB_POWER_OFF  0x4321fedc

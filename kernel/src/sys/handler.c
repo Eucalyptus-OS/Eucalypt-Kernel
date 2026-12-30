@@ -3,6 +3,7 @@
 #include <fs/vfs.h>
 #include <fs/devfs.h>
 #include <fs/pipe.h>
+#include <fs/unix_socket.h>
 #include <multitasking/sched.h>
 #include <multitasking/proc.h>
 #include <multitasking/thread.h>
@@ -25,6 +26,7 @@ extern int execve(const char *path, char *const argv[], char *const envp[]);
 extern int pause();
 extern int sys_nanosleep(const struct timespec *req, struct timespec *rem);
 extern int dup(int fd);
+extern int ftruncate(int fd, off_t length);
 extern int setpgid(int pid, int pgid);
 extern int getpgid(int pid);
 extern int getpgrp(void);
@@ -42,8 +44,6 @@ extern uint64_t sys_reboot(int cmd);
 
 // Per-fd descriptor flags (FD_CLOEXEC), served by F_GETFD/F_SETFD
 static int fd_flags[MAX_FCNTL_FDS];
-// Per-fd open status flags (O_APPEND, O_NONBLOCK, ...), served by F_GETFL/F_SETFL
-static int fd_status_flags[MAX_FCNTL_FDS];
 
 // Convert a negative return plus kernel errno into the negated -errno the syscall ABI expects
 static uint64_t ret_errno(long ret) {
@@ -75,6 +75,12 @@ static ssize_t sys_pipe_vfs_read(vfs_node_t *node, void *buf, size_t count, off_
     return pipe_read(p, buf, count);
 }
 
+static ssize_t sys_pipe_vfs_read_nb(vfs_node_t *node, void *buf, size_t count, off_t offset) {
+    (void)offset;
+    pipe_t *p = (pipe_t *)node->priv;
+    return pipe_read_nb(p, buf, count);
+}
+
 // VFS write backend forwarding to the pipe object so userspace writes reach pipe_write()
 static ssize_t sys_pipe_vfs_write(vfs_node_t *node, const void *buf, size_t count, off_t offset) {
     (void)offset;
@@ -95,6 +101,7 @@ static vfs_node_ops_t pipe_read_ops = {
     .truncate = NULL,
     .symlink = NULL,
     .readlink = NULL,
+    .read_nb = sys_pipe_vfs_read_nb,
 };
 
 // Write-end ops: no read slot means reading from the write end fails cleanly
@@ -155,18 +162,39 @@ static uint64_t sys_fcntl(int fd, int cmd, uint64_t arg) {
             fd_flags[fd] = (int)arg;
             return 0;
 
-        // F_GETFL/F_SETFL manage the open status flags (O_APPEND, O_NONBLOCK, ...)
-        case F_GETFL:
-            return (uint64_t)fd_status_flags[fd];
+        // F_GETFL/F_SETFL operate on the open file description used by read().
+        case F_GETFL: {
+            struct pcb *proc = sched_current_proc();
+            if (!proc || fd >= MAX_FDS || !proc->fd_table[fd])
+                return (uint64_t)-EBADF;
+            return (uint64_t)proc->fd_table[fd]->flags;
+        }
 
-        case F_SETFL:
-            fd_status_flags[fd] = (int)arg;
+        case F_SETFL: {
+            struct pcb *proc = sched_current_proc();
+            if (!proc || fd >= MAX_FDS || !proc->fd_table[fd])
+                return (uint64_t)-EBADF;
+            vfs_file_t *file = proc->fd_table[fd];
+            file->flags = (file->flags & ~(O_APPEND | O_NONBLOCK)) |
+                          ((int)arg & (O_APPEND | O_NONBLOCK));
             return 0;
+        }
 
         default:
             // Unsupported command
             return (uint64_t)-EINVAL;
     }
+}
+
+static tty_t *tty_for_fd(int fd) {
+    struct pcb *p = sched_current_proc();
+    if (p && fd >= 0 && fd < MAX_FDS && p->fd_table[fd]) {
+        vfs_node_t *n = p->fd_table[fd]->node;
+        if (n && n->type == VFS_NODE_DEV && n->priv &&
+            strcmp(((devfs_dev_t *)n->priv)->name, "ttyp0") == 0)
+            return pty_slave();
+    }
+    return tty_get_active();
 }
 
 // Central syscall entry: dispatch on the number and hand the result back via ctx->rax
@@ -287,11 +315,12 @@ uint64_t syscall_handler(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t ar
             break;
 
         case SYS_FORK:
-            result = (uint64_t)fork();
+            result = ret_errno(fork());
             break;
 
         case SYS_EXECVE:
-            result = (uint64_t)execve((const char *)arg1, (char *const *)arg2, (char *const *)arg3);
+            result = ret_errno(execve((const char *)arg1, (char *const *)arg2,
+                                      (char *const *)arg3));
             break;
 
         case SYS_EXIT:
@@ -389,7 +418,7 @@ uint64_t syscall_handler(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t ar
             break;
         }
         case SYS_PAUSE: {
-            result = pause();
+            result = ret_errno(pause());
             break;
         }
 
@@ -403,7 +432,7 @@ uint64_t syscall_handler(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t ar
                 result = (uint64_t)-EFAULT;
                 break;
             }
-            result = (tty_getattr(tty_get_active(), u) == 0) ? 0 : (uint64_t)-EINVAL;
+            result = (tty_getattr(tty_for_fd((int)arg2), u) == 0) ? 0 : (uint64_t)-EINVAL;
             break;
         }
 
@@ -413,7 +442,7 @@ uint64_t syscall_handler(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t ar
                 result = (uint64_t)-EFAULT;
                 break;
             }
-            result = (tty_setattr(tty_get_active(), u) == 0) ? 0 : (uint64_t)-EINVAL;
+            result = (tty_setattr(tty_for_fd((int)arg2), u) == 0) ? 0 : (uint64_t)-EINVAL;
             break;
         }
 
@@ -432,7 +461,49 @@ uint64_t syscall_handler(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t ar
             break;
 
         case SYS_UNLINKAT:
-            result = ret_errno(unlink((const char *)arg2));
+            if (unix_socket_unlink((const char *)arg2))
+                result = 0;
+            else
+                result = ret_errno(unlink((const char *)arg2));
+            break;
+
+        case SYS_MKDIR:
+            result = ret_errno(mkdir((const char *)arg1, (uint32_t)arg2));
+            break;
+
+        case SYS_RMDIR:
+            result = ret_errno(rmdir((const char *)arg1));
+            break;
+
+        case SYS_SOCKET:
+            result = ret_errno(unix_socket_create((int)arg1, (int)arg2,
+                                                  (int)arg3));
+            break;
+
+        case SYS_BIND:
+            result = ret_errno(unix_socket_bind((int)arg1, (const void *)arg2,
+                                                (size_t)arg3));
+            break;
+
+        case SYS_LISTEN:
+            result = ret_errno(unix_socket_listen((int)arg1, (int)arg2));
+            break;
+
+        case SYS_ACCEPT:
+            result = ret_errno(unix_socket_accept((int)arg1, (void *)arg2,
+                                                  (uint32_t *)arg3, (int)arg4));
+            break;
+
+        case SYS_CONNECT:
+            result = ret_errno(unix_socket_connect((int)arg1, (const void *)arg2,
+                                                   (size_t)arg3));
+            break;
+
+        case SYS_PSELECT:
+            result = (uint64_t)(int64_t)unix_socket_pselect(
+                (int)arg1, (uint64_t *)arg2, (uint64_t *)arg3,
+                (uint64_t *)arg4, (const struct timespec *)arg5,
+                (const void *)arg6);
             break;
 
         case SYS_PIPE: {
@@ -501,6 +572,10 @@ uint64_t syscall_handler(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t ar
             }
             break;
         }
+
+        case SYS_FTRUNCATE:
+            result = ret_errno(ftruncate((int)arg1, (off_t)arg2));
+            break;
     }
 
     // sigreturn restores rax from the signal frame itself; for all others report the result

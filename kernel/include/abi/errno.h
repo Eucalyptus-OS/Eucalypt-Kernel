@@ -41,4 +41,13 @@
 #define ENOSYS          38
 #define ENOTEMPTY       39
 #define ELOOP           40
+#define ENOTSOCK        88
+#define EPROTONOSUPPORT 93
+#define EOPNOTSUPP      95
+#define EAFNOSUPPORT    97
+#define EADDRINUSE      98
+#define ENOBUFS        105
+#define EISCONN        106
+#define ENOTCONN       107
+#define ECONNREFUSED   111
 #define EWOULDBLOCK     EAGAIN

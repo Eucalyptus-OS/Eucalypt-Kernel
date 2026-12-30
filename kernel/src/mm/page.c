@@ -10,13 +10,6 @@ extern volatile struct limine_framebuffer_request framebuffer_request;
 
 #define PAGE_SIZE 0x1000
 
-#define PAGE_PRESENT 0x1
-#define PAGE_WRITABLE (0x1 << 1)
-#define PAGE_USER (0x1 << 2)
-#define PAGE_ACCESSED (0x1 << 5)
-#define PAGE_DIRTY (0x1 << 6)
-#define PAGE_NXE (1ULL << 63)
-
 #define GET_PAGE_OFFSET(addr) ((addr) & 0xFFF)
 
 #define PAGE_ADDR_MASK 0x000FFFFFFFFFF000ULL // masks off the flag bits to isolate the physical frame address

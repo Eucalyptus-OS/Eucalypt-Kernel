@@ -21,6 +21,7 @@ extern volatile struct limine_framebuffer_request framebuffer_request;
 
 static tty_t   ttys[TTY_MAX];
 static uint8_t active_tty = 0;
+static bool    tty_fb_enabled = true;
 static void  (*global_output_fn)(tty_t *tty, char c) = NULL;
 
 static uint32_t *tty_fb(tty_t *tty) {
@@ -33,7 +34,10 @@ static uint32_t tty_fb_stride() {
 
 static void tty_blit(tty_t *tty);
 static void tty_blit_region(tty_t *tty, uint32_t start_row, uint32_t end_row);
+static void tty_flush_dirty(tty_t *tty);
 static void tty_fill_cell(tty_t *tty, uint32_t row, uint32_t col, uint32_t color);
+static void tty_mark_row_dirty(tty_t *tty, uint32_t row);
+static void tty_mark_all_dirty(tty_t *tty);
 
 static uint8_t tty_font[128][8] = {
     ['!'] = { 0x18, 0x3C, 0x3C, 0x18, 0x18, 0x00, 0x18, 0x00 },
@@ -150,7 +154,7 @@ static void tty_new_line(tty_t *tty) {
         memset(last_row, 0, row_bytes * sizeof(uint32_t));
 
         tty->row = tty->max_rows - 1;
-        tty_blit(tty);
+        tty_mark_all_dirty(tty);
     } else {
         tty->row++;
     }
@@ -178,10 +182,10 @@ void putchar(tty_t *tty, char c) {
             }
         }
 
+        tty_mark_row_dirty(tty, tty->row);
         tty->col++;
-    if (tty->col >= tty->max_cols)
+        if (tty->col >= tty->max_cols)
             tty_new_line(tty);
-        tty_blit_region(tty, tty->row, tty->row);
         return;
     } else if (c == '\n') {
         tty_new_line(tty);
@@ -197,7 +201,6 @@ void putchar(tty_t *tty, char c) {
             tty->col = tty->max_cols - 1;
         }
         tty_fill_cell(tty, tty->row, tty->col, tty->bg);
-        tty_blit_region(tty, tty->row, tty->row);
         return;
     }
 
@@ -211,6 +214,7 @@ void putchar(tty_t *tty, char c) {
     uint32_t stride = tty_fb_stride();
     uint32_t *fb = tty_fb(tty);
     uint16_t cell_w = GLYPH_W + LETTER_SPACING_PX;
+    uint32_t drawn_row = tty->row;
     uint32_t origin_x = tty->origin_x + (tty->col * cell_w);
     uint32_t origin_y = tty->origin_y + (tty->row * GLYPH_H);
 
@@ -225,10 +229,10 @@ void putchar(tty_t *tty, char c) {
         }
     }
 
+    tty_mark_row_dirty(tty, drawn_row);
     tty->col++;
     if (tty->col >= tty->max_cols)
         tty_new_line(tty);
-    tty_blit_region(tty, tty->row, tty->row);
 }
 
 static void tty_fill_cell(tty_t *tty, uint32_t row, uint32_t col, uint32_t color) {
@@ -246,6 +250,7 @@ static void tty_fill_cell(tty_t *tty, uint32_t row, uint32_t col, uint32_t color
             px[j] = color;
         }
     }
+    tty_mark_row_dirty(tty, row);
 }
 
 static void tty_clear_screen(tty_t *tty) {
@@ -265,7 +270,10 @@ static void tty_clear_line(tty_t *tty, int from, int to) {
 }
 
 static void tty_blit_region(tty_t *tty, uint32_t start_row, uint32_t end_row) {
-    if (!tty->backbuf) return;
+    // A graphical desktop owns the framebuffer; never overwrite its pixels with
+    // kernel console glyphs (which otherwise shows up as a stray black bar or
+    // echoed keystrokes on top of the GUI).
+    if (!tty->backbuf || !tty_fb_enabled) return;
     uint32_t stride = tty_fb_stride();
     uint32_t *real_fb = (uint32_t *)framebuffer_request.response->framebuffers[0]->address;
     uint32_t start_y = tty->origin_y + start_row * GLYPH_H;
@@ -278,7 +286,15 @@ static void tty_blit_region(tty_t *tty, uint32_t start_row, uint32_t end_row) {
 }
 
 static void tty_blit(tty_t *tty) {
+    if (!tty->backbuf) return;
     tty_blit_region(tty, 0, tty->max_rows - 1);
+    tty->has_dirty = false;
+}
+
+static void tty_flush_dirty(tty_t *tty) {
+    if (!tty->backbuf || !tty->has_dirty) return;
+    tty_blit_region(tty, tty->dirty_row_start, tty->dirty_row_end);
+    tty->has_dirty = false;
 }
 
 static void tty_set_cursor(tty_t *tty, uint32_t row, uint32_t col) {
@@ -327,6 +343,25 @@ static const uint32_t ansi_colors[8] = {
     0x0000AAAA, /* 6: cyan    */
     0x00AAAAAA, /* 7: white   */
 };
+
+static void tty_mark_row_dirty(tty_t *tty, uint32_t row) {
+    if (row >= tty->max_rows) return;
+    if (!tty->has_dirty) {
+        tty->dirty_row_start = row;
+        tty->dirty_row_end = row;
+        tty->has_dirty = true;
+    } else {
+        if (row < tty->dirty_row_start) tty->dirty_row_start = row;
+        if (row > tty->dirty_row_end) tty->dirty_row_end = row;
+    }
+}
+
+static void tty_mark_all_dirty(tty_t *tty) {
+    if (tty->max_rows == 0) return;
+    tty->dirty_row_start = 0;
+    tty->dirty_row_end = tty->max_rows - 1;
+    tty->has_dirty = true;
+}
 
 static void tty_esc_finish(tty_t *tty, char c) {
     switch (c) {
@@ -393,7 +428,6 @@ static void tty_esc_finish(tty_t *tty, char c) {
         default:
             break;
     }
-    tty_blit(tty);
     tty_esc_reset(tty);
 }
 
@@ -476,8 +510,6 @@ static void tty_putchar_raw(tty_t *tty, char c) {
 }
 
 void tty_input(tty_t *tty, char c) {
-    if (c == '\r' || c == '\n' || c == 0x1b)
-        print("TTYIN c=0x%x iflag=0x%x lflag=0x%x\n", (unsigned)c, tty->termios.c_iflag, tty->termios.c_lflag);
     if (tty->termios.c_iflag & ICRNL && c == '\r')
         c = '\n';
 
@@ -489,6 +521,7 @@ void tty_input(tty_t *tty, char c) {
             tty->raw.head = tty->raw.tail = tty->raw.count = 0;
             if (tty->termios.c_lflag & ECHO)
                 tty_putchar_raw(tty, '\n');
+            tty_flush_dirty(tty);
             return;
         }
         if (c == tty->termios.c_cc[VQUIT]) {
@@ -498,6 +531,7 @@ void tty_input(tty_t *tty, char c) {
             tty->raw.head = tty->raw.tail = tty->raw.count = 0;
             if (tty->termios.c_lflag & ECHO)
                 tty_putchar_raw(tty, '\n');
+            tty_flush_dirty(tty);
             return;
         }
         if (c == tty->termios.c_cc[VSUSP]) {
@@ -507,6 +541,7 @@ void tty_input(tty_t *tty, char c) {
             tty->raw.head = tty->raw.tail = tty->raw.count = 0;
             if (tty->termios.c_lflag & ECHO)
                 tty_putchar_raw(tty, '\n');
+            tty_flush_dirty(tty);
             return;
         }
     }
@@ -522,6 +557,7 @@ void tty_input(tty_t *tty, char c) {
                     tty->putchar(tty, '\b');
                 }
             }
+            tty_flush_dirty(tty);
             return;
         }
 
@@ -534,6 +570,7 @@ void tty_input(tty_t *tty, char c) {
             while (ring_pop(&tty->raw, &byte))
                 ring_push(&tty->cooked, byte);
             tty_wake(tty);
+            tty_flush_dirty(tty);
             return;
         }
 
@@ -543,6 +580,7 @@ void tty_input(tty_t *tty, char c) {
             while (ring_pop(&tty->raw, &byte))
                 ring_push(&tty->cooked, byte);
             tty_wake(tty);
+            tty_flush_dirty(tty);
             return;
         }
 
@@ -556,6 +594,7 @@ void tty_input(tty_t *tty, char c) {
         ring_push(&tty->cooked, (uint8_t)c);
         tty_wake(tty);
     }
+    tty_flush_dirty(tty);
 }
 
 int32_t tty_write(tty_t *tty, const uint8_t *buf, uint32_t count) {
@@ -570,6 +609,7 @@ int32_t tty_write(tty_t *tty, const uint8_t *buf, uint32_t count) {
             tty_putchar_raw(tty, c);
         }
     }
+    tty_flush_dirty(tty);
     return (int32_t)count;
 }
 
@@ -736,10 +776,13 @@ static void tty_cc_user_to_kernel(const uint8_t *u, uint8_t *k) {
 int tty_ioctl(devfs_dev_t *dev, unsigned long req, void *arg) {
     (void)dev;
     tty_t *tty = tty_get_active();
-    if (!tty || !arg) {
+    if (!tty || (!arg && req != TIOCSGRAPHICS)) {
         return -1;
     }
     switch (req) {
+        case TIOCSGRAPHICS:
+            tty_fb_enabled = ((uintptr_t)arg != 0);
+            return 0;
         case TIOCGPGRP:
             *(int *)arg = (int)tty->fg_pgrp;
             return 0;
@@ -770,7 +813,6 @@ int tty_getattr(tty_t *tty, struct termios_user *u) {
 int tty_setattr(tty_t *tty, const struct termios_user *u) {
     if (!tty || !u) return -1;
 
-    print("TTYSET iflag=0x%x lflag=0x%x\n", u->c_iflag, u->c_lflag);
     tty->termios.c_iflag = u->c_iflag;
     tty->termios.c_oflag = u->c_oflag;
     tty->termios.c_lflag = u->c_lflag;
