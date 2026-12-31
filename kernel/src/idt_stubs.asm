@@ -6,7 +6,16 @@ extern ahci_handler
 extern keyboard_handler
 extern mouse_handler
 extern syscall_handler
-extern current_tcb
+extern bkl_lock
+extern bkl_unlock
+
+; swapgs when the saved CS (at rsp+%1) is a user segment.
+%macro SWAPGS_IF_USER 1
+    test byte [rsp + %1], 3
+    jz %%skip
+    swapgs
+%%skip:
+%endmacro
 
 global ahci_stub
 global isr_stub_table
@@ -31,6 +40,7 @@ isr_stub_table:
 ; Stub for exceptions without an error code: save GPRs, call C handler, iretq.
 %macro ISR_NOERR 1
 isr_stub_%+%1:
+    SWAPGS_IF_USER 8
     push 0
     push rax
     push rbx
@@ -47,10 +57,13 @@ isr_stub_%+%1:
     push r13
     push r14
     push r15
+    call bkl_lock
     mov rdx, rsp
     mov rdi, %1
     xor rsi, rsi
     call exception_handler
+    cli
+    call bkl_unlock
     pop r15
     pop r14
     pop r13
@@ -67,12 +80,15 @@ isr_stub_%+%1:
     pop rbx
     pop rax
     add rsp, 8
+    cli
+    SWAPGS_IF_USER 8
     iretq
 %endmacro
 
 ; Stub for exceptions with an error code pushed by the CPU: pass it to the handler.
 %macro ISR_ERR 1
 isr_stub_%+%1:
+    SWAPGS_IF_USER 16
     push rax
     push rbx
     push rcx
@@ -88,11 +104,14 @@ isr_stub_%+%1:
     push r13
     push r14
     push r15
+    call bkl_lock
     mov rdx, rsp
     mov rdi, %1
     ; arg2: fetch the error code stored above all the saved registers.
     mov rsi, [rsp + 120]
     call exception_handler
+    cli
+    call bkl_unlock
     pop r15
     pop r14
     pop r13
@@ -109,6 +128,8 @@ isr_stub_%+%1:
     pop rbx
     pop rax
     add rsp, 8
+    cli
+    SWAPGS_IF_USER 8
     iretq
 %endmacro
 
@@ -148,6 +169,7 @@ ISR_NOERR 31
 
 ; IRQ 0x20 (APIC timer): save regs, call timer_handler, iretq.
 apic_stub:
+    SWAPGS_IF_USER 8
     push rax
     push rbx
     push rcx
@@ -177,10 +199,13 @@ apic_stub:
     pop rcx
     pop rbx
     pop rax
+    cli
+    SWAPGS_IF_USER 8
     iretq
 
 ; IRQ 0x21 (AHCI storage): dispatch to ahci_handler.
 ahci_stub:
+    SWAPGS_IF_USER 8
     push rax
     push rbx
     push rcx
@@ -195,7 +220,10 @@ ahci_stub:
     push r13
     push r14
     push r15
+    call bkl_lock
     call ahci_handler
+    cli
+    call bkl_unlock
     pop r15
     pop r14
     pop r13
@@ -210,10 +238,13 @@ ahci_stub:
     pop rcx
     pop rbx
     pop rax
+    cli
+    SWAPGS_IF_USER 8
     iretq
 
 ; IRQ 0x22 (PS/2 keyboard): dispatch to keyboard_handler.
 keyboard_stub:
+    SWAPGS_IF_USER 8
     push rax
     push rbx
     push rcx
@@ -228,7 +259,10 @@ keyboard_stub:
     push r13
     push r14
     push r15
+    call bkl_lock
     call keyboard_handler
+    cli
+    call bkl_unlock
     pop r15
     pop r14
     pop r13
@@ -243,10 +277,13 @@ keyboard_stub:
     pop rcx
     pop rbx
     pop rax
+    cli
+    SWAPGS_IF_USER 8
     iretq
 
 ; IRQ 0x23 (PS/2 mouse): dispatch to mouse_handler.
 mouse_stub:
+    SWAPGS_IF_USER 8
     push rax
     push rbx
     push rcx
@@ -261,7 +298,10 @@ mouse_stub:
     push r13
     push r14
     push r15
+    call bkl_lock
     call mouse_handler
+    cli
+    call bkl_unlock
     pop r15
     pop r14
     pop r13
@@ -276,10 +316,13 @@ mouse_stub:
     pop rcx
     pop rbx
     pop rax
+    cli
+    SWAPGS_IF_USER 8
     iretq
 
 ; int 0x80 from user mode: dispatch to syscall_handler.
 int128_handler:
+    SWAPGS_IF_USER 8
     push 0
     push rax
     push rbx
@@ -296,12 +339,19 @@ int128_handler:
     push r13
     push r14
     push r15
+    call bkl_lock
+    mov rdi, [rsp + 72]
+    mov rsi, [rsp + 80]
+    mov rdx, [rsp + 88]
+    mov rcx, [rsp + 96]
     mov r8, [rsp + 40]      ; arg4 = user r10
     mov r9, [rsp + 56]      ; arg5 = user r8
     mov rax, rsp
     push rax
     call syscall_handler
     add rsp, 8
+    cli
+    call bkl_unlock
     pop r15
     pop r14
     pop r13
@@ -318,14 +368,16 @@ int128_handler:
     pop rbx
     pop rax
     add rsp, 8
+    cli
+    SWAPGS_IF_USER 8
     iretq
 
 ; SYSCALL entry: move to the kernel stack and build a user_context_t frame.
 syscall_entry_stub:
-    cli
+    swapgs
     ; Keep user RSP in r11, then load this thread's kernel stack (tcb+16).
     mov r11, rsp
-    mov rsp, [rel current_tcb]
+    mov rsp, [gs:8]
     mov rsp, [rsp + 16]
     ; Push a user iretq frame (SS, RSP, RFLAGS with IF set, CS, RIP=rcx)...
     push USER_SS
@@ -351,6 +403,7 @@ syscall_entry_stub:
     push r13
     push r14
     push r15
+    call bkl_lock
     ; Run the C handler with interrupts enabled.
     sti
     ; Extract the syscall number and its arguments from the saved user GPRs.
@@ -366,6 +419,8 @@ syscall_entry_stub:
     push r10                ; arg6, the handler's 7th (stack-passed) argument
     call syscall_handler
     add rsp, 16
+    cli
+    call bkl_unlock
     pop r15
     pop r14
     pop r13
@@ -382,4 +437,6 @@ syscall_entry_stub:
     pop rbx
     pop rax
     add rsp, 8
+    cli
+    SWAPGS_IF_USER 8
     iretq

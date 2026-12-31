@@ -39,6 +39,8 @@ static ssize_t master_write(devfs_dev_t *d, const void *buf, size_t n) {
     (void)d;
     for (size_t i = 0; i < n; i++) {
         char c = ((const char *)buf)[i];
+        if (c == '\b' && (pty.termios.c_lflag & ICANON))
+            c = 0x7F;
         tty_input(&pty, c);
     }
     return n;

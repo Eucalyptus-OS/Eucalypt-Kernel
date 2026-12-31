@@ -1,11 +1,11 @@
 [BITS 64]
 
-extern current_tcb
 extern tss_set_kernel_stack
 
 global switch_task
 global fork_child_restore
 global exec_switch_resume
+extern bkl_release_all
 
 ; Offset layout of struct tcb, mirroring thread.h.
 struc tcb
@@ -42,7 +42,7 @@ switch_task:
     push r14
     push r15
 
-    mov rax, [rel current_tcb]
+    mov rax, [gs:8]
     ; current_tcb is NULL only for the very first switch (nothing to save).
     test rax, rax
     jz .first_switch
@@ -55,7 +55,7 @@ switch_task:
 
 .first_switch:
     ; The incoming task (rdi) becomes current from now on.
-    mov [rel current_tcb], rdi
+    mov [gs:8], rdi
 
     ; Retarget the TSS so ring-0 entry (syscalls/interrupts) uses the new stack.
     push rdi
@@ -111,13 +111,34 @@ fork_child_restore:
     mov rcx, 0xC0000100
     push rax
     push rdx
-    mov rdx, [rel current_tcb]
+    mov rdx, [gs:8]
     mov rax, [rdx + tcb.fs_base]
     mov edx, [rdx + tcb.fs_base + 4]
     wrmsr
     pop rdx
     pop rax
 
+    cli
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    call bkl_release_all
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    swapgs
     iretq
 
 ; Resume a task from a register frame saved on the stack by exec.
@@ -125,7 +146,7 @@ exec_switch_resume:
     ; rdi points at the saved frame on the target's kernel stack.
     mov rsp, rdi
     ; Restore FS base, then pop the saved registers below.
-    mov rax, [rel current_tcb]
+    mov rax, [gs:8]
     mov rcx, 0xC0000100
     mov rdx, rax
     mov rax, [rdx + tcb.fs_base]

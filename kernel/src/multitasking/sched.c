@@ -10,8 +10,20 @@ extern void switch_task(struct tcb *t);
 
 extern volatile uint64_t system_ticks;
 
-// The thread currently executing (or the next to run) on this CPU.
-struct tcb *current_tcb = NULL;
+// A thread that is current on any CPU must not be run or freed elsewhere.
+static bool on_cpu(struct tcb *t) {
+    for (int i = 0; i < MAX_CPUS; i++)
+        if (cpus[i].current == t)
+            return true;
+    return false;
+}
+
+// Switch threads, keeping the lock depth with the thread.
+static void switch_to(struct tcb *t) {
+    int depth = this_cpu()->depth;
+    switch_task(t);
+    this_cpu()->depth = depth; // may now be a different CPU
+}
 
 
 // Confirm p is still linked into the live process list before using it.
@@ -38,7 +50,7 @@ static void reap_exited() {
     struct tcb *r = thread_list;
     do {
         struct tcb *next = r->next;
-        if (r->state == Exited && r != current_tcb) {
+        if (r->state == Exited && !on_cpu(r)) {
             struct pcb *owner = r->parent;
             int all_exited = 0;
             // Walk the owner's threads: all_exited = every one has finished.
@@ -92,7 +104,6 @@ void schedule() {
     reap_exited();
 
     if (!thread_list) {
-        print("No threads to switch to\n");
         asm volatile ("push %0; popfq" :: "r"(flags));
         return;
     }
@@ -101,10 +112,9 @@ void schedule() {
         // Very first switch: just start the first thread found in the Ready state.
         struct tcb *t = thread_list;
         do {
-            if (t->state == Ready) {
+            if (t->state == Ready && !on_cpu(t)) {
                 t->state = Running;
-                print("Switching to first task %d\n", t->tid);
-                switch_task(t);
+                switch_to(t);
                 asm volatile ("push %0; popfq" :: "r"(flags));
                 return;
             }
@@ -117,13 +127,13 @@ void schedule() {
     // Fair scan: start looking for a Ready thread just past the current one.
     struct tcb *t = current_tcb->next;
     for (uint64_t i = 0; i < thread_count; i++) {
-        if (t->state == Ready) {
+        if (t->state == Ready && !on_cpu(t)) {
             // Put the outgoing thread back on the ready list for its next turn.
             if (current_tcb->state == Running) {
                 current_tcb->state = Ready;
             }
             t->state = Running;
-            switch_task(t);
+            switch_to(t);
             asm volatile ("push %0; popfq" :: "r"(flags));
             return;
         }
@@ -155,9 +165,8 @@ struct tcb *block_current() {
 
     // Halt here until the thread is woken and scheduled back onto the CPU.
     while (current_tcb == t && t->state == Blocked) {
-        asm volatile ("sti");
-        asm volatile ("hlt");
-        asm volatile ("cli");
+        kernel_wait();
+        schedule();
     }
     return t;
 }
@@ -192,9 +201,8 @@ struct tcb *block_current_timeout(uint64_t wake_tick) {
     schedule();
 
     while (current_tcb == t && t->state == Blocked) {
-        asm volatile ("sti");
-        asm volatile ("hlt");
-        asm volatile ("cli");
+        kernel_wait();
+        schedule();
     }
     // Deadline reached: clear the timeout flag before returning.
     current_tcb->timed = 0;

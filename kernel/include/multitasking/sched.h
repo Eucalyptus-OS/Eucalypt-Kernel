@@ -1,7 +1,6 @@
 #pragma once
 
-// The thread currently running (or about to run) on this CPU.
-extern struct tcb *current_tcb;
+#include <cpu.h> // current_tcb is per-CPU
 
 // Pick the next Ready thread and context-switch to it.
 void schedule();

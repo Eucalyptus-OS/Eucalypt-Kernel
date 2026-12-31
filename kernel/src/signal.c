@@ -89,8 +89,11 @@ static void sig_default_action(struct pcb *p, int sig) {
             // The dying process switches away here and must never come back
             if (p == sched_current_proc()) {
                 schedule();
-                asm volatile ("sti");
-                for (;;) asm volatile ("hlt");
+                asm volatile ("cli");
+                for (;;) {
+                    kernel_wait();
+                    schedule();
+                }
             }
             break;
         case SIG_ACTION_STOP:

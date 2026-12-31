@@ -252,8 +252,10 @@ void _exit(uint64_t exit_code) {
     schedule();
 
     // Belt-and-braces: park forever if control somehow returns
+    asm volatile ("cli");
     for (;;) {
-        asm volatile ("hlt");
+        kernel_wait();
+        schedule();
     }
 }
 
@@ -502,6 +504,10 @@ int pause() {
     // Keep waiting (rescheduling) until some signal is pending
     while (p->sigstate.pending == 0) {
         schedule();
+        if (p->sigstate.pending == 0 && current_tcb->state == Blocked) {
+            asm volatile ("cli");
+            kernel_wait();
+        }
         if (p->sigstate.pending == 0) {
             current_tcb->state = Blocked;
         }
@@ -513,17 +519,9 @@ int pause() {
     return -1;
 }
 
-// Scheduler tick rate. The LAPIC timer is reloaded with `apic_count` behind a
-// /16 divider, so the period is apic_count * 16 / bus_clock, and the bus clock is
-// not discoverable from inside the guest. This constant was measured instead:
-// a 300 ms nanosleep rounds up to 2 ticks and returned in 63.0 ms, giving
-// 31.5 ms per tick. Re-derive it with a sleep-vs-clock_gettime measurement if
-// the APIC setup ever changes.
-//
-// The consequence to keep in mind: sleep resolution is one whole tick. A sleep
-// shorter than a tick still costs a full tick, and rounding is always up so a
-// request never returns early.
-#define TICKS_PER_SEC 32
+// Scheduler tick rate: apic.c calibrates the LAPIC timer to 10 ms per tick.
+// Sleep resolution is one whole tick, rounded up.
+#define TICKS_PER_SEC 100
 
 #define NSEC_PER_SEC 1000000000LL
 

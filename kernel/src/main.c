@@ -4,6 +4,8 @@
 #include <limine.h>
 #include <gdt.h>
 #include <idt.h>
+#include <smp.h>
+#include <cpu.h>
 #include <acpi.h>
 #include <apic.h>
 #include <logging/print.h>
@@ -43,7 +45,7 @@ extern int setup_user_stack(uintptr_t pml4, char *const argv[], char *const envp
                             uint64_t *out_rsp);
 
 // Enable SSE and XSAVE so user code can use the FPU and vector registers.
-static void enable_sse() {
+void enable_sse(void) {
     uint64_t cr0, cr4;
 
     // CR0: clear EM and TS, set MP, so FPU/SSE instructions execute natively.
@@ -163,6 +165,12 @@ static volatile struct limine_module_request module_request = {
 	.revision = 0
 };
 
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_mp_request mp_request = {
+	.id = LIMINE_MP_REQUEST_ID,
+	.revision = 0
+};
+
 __attribute__((used, section(".limine_requests_start")))
 static volatile uint64_t limine_requests_start_marker[] = LIMINE_REQUESTS_START_MARKER;
 
@@ -177,7 +185,7 @@ static void hcf() {
 }
 
 // Configure PAT entry 7 as write-combining before installing framebuffer PTEs.
-static bool setup_framebuffer_pat() {
+bool setup_framebuffer_pat(void) {
     uint32_t eax, ebx, ecx, edx;
     asm volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
                             : "a"(1), "c"(0));
@@ -236,6 +244,7 @@ static void initialize_platform() {
 	idt_init();
 	acpi_parse_tables();
 	apic_init();
+	smp_init(mp_request.response);
 }
 
 static void initialize_devices() {
@@ -271,7 +280,8 @@ void kmain() {
         hcf();
     }
 
-    gdt_init();
+    gdt_init(&cpus[0]);
+    bkl_lock(); // held until the first thread leaves the kernel
     syscall_setup();
     if (!initialize_memory()) {
         hcf();
@@ -282,6 +292,7 @@ void kmain() {
     boot_initramfs();
 
     // All subsystems are up: enable interrupts before idling.
+    bkl_release_all();
     asm volatile ("sti");
 
     hcf();

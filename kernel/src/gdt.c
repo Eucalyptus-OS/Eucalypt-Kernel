@@ -1,27 +1,8 @@
 #include <stdint.h>
 #include <gdt.h>
+#include <cpu.h>
 
 extern void reload();
-
-// Flat 64-bit GDT store: 8 entries x 8 bytes (null, kernel/user code+data, TSS).
-uint8_t gdt_table[8][8] = {0};
-
-// AMD64 task-state segment: rsp0 is the kernel stack used on ring-0 entry.
-struct tss {
-    uint32_t reserved0;
-    uint64_t rsp0;
-    uint64_t rsp1;
-    uint64_t rsp2;
-    uint64_t ist1;
-    uint64_t ist2;
-    uint64_t ist3;
-    uint64_t ist4;
-    uint64_t ist5;
-    uint64_t ist6;
-    uint64_t ist7;
-    uint64_t reserved1;
-    uint16_t iomap_base;
-} __attribute__ ((packed));
 
 // Operand for LGDT: packed so it can be loaded straight from memory.
 struct gdtr {
@@ -29,12 +10,9 @@ struct gdtr {
     uint64_t base;
 } __attribute__ ((packed));
 
-// Global for the CPU
-static struct tss global_tss = {0};
-
 // Encode a 32-bit-flavored flat segment descriptor into entry `index`.
-static inline void set_descriptor(uint8_t index, uint32_t base, uint32_t limit, uint8_t access, uint8_t flags) {
-    uint8_t *target = gdt_table[index];
+static inline void set_descriptor(uint8_t (*gdt)[8], uint8_t index, uint32_t base, uint32_t limit, uint8_t access, uint8_t flags) {
+    uint8_t *target = gdt[index];
 
     target[0] = limit & 0xFF;
     target[1] = (limit >> 8) & 0xFF;
@@ -48,10 +26,10 @@ static inline void set_descriptor(uint8_t index, uint32_t base, uint32_t limit, 
 }
 
 // Encode a 64-bit TSS descriptor across two GDT entries (base high/low).
-static inline void set_tss_descriptor(uint8_t index, uint64_t base, uint32_t limit, uint8_t access) {
-    set_descriptor(index, (uint32_t)(base & 0xFFFFFFFF), limit, access, 0x0);
+static inline void set_tss_descriptor(uint8_t (*gdt)[8], uint8_t index, uint64_t base, uint32_t limit, uint8_t access) {
+    set_descriptor(gdt, index, (uint32_t)(base & 0xFFFFFFFF), limit, access, 0x0);
 
-    uint8_t *target = gdt_table[index + 1];
+    uint8_t *target = gdt[index + 1];
 
     uint32_t base_hi = (uint32_t)(base >> 32); // The upper 32 bits of the TSS base
     target[0] = base_hi & 0xFF;
@@ -64,47 +42,6 @@ static inline void set_tss_descriptor(uint8_t index, uint64_t base, uint32_t lim
     target[6] = 0;
     target[7] = 0;
 }
-
-// Fill the static TSS and install its descriptor at GDT index 5.
-static inline void write_tss() {
-    uint64_t base = (uint64_t)&global_tss;
-    uint32_t limit = sizeof(struct tss) - 1;
-
-    global_tss.iomap_base = sizeof(struct tss);
-    set_tss_descriptor(5, base, limit, 0x89); // TSS Descriptor
-}
-
-// Build the initial GDT (null, kernel/user segments, TSS) and activate it.
-void gdt_init() {
-    // Layout: null(0), kernel code/data(1,2), user data/code(3,4), then TSS.
-    set_descriptor(0, 0, 0, 0, 0);
-    set_descriptor(1, 0, 0xFFFFFFFF, 0x9A, 0xA);
-    set_descriptor(2, 0, 0xFFFFFFFF, 0x92, 0xC);
-    set_descriptor(3, 0, 0xFFFFFFFF, 0xF2, 0xC);
-    set_descriptor(4, 0, 0xFFFFFFFF, 0xFA, 0xA);
-
-    write_tss();
-    struct gdtr ptr = {
-        .limit = sizeof(gdt_table) - 1,
-        .base = (uint64_t)&gdt_table
-    };
-
-    // Load the new GDT into the running CPU.
-    asm volatile ("lgdt %0" :: "m"(ptr));
-
-    // Load the TSS selector (0x28 = index 5 << 3) so rsp0 switching works.
-    uint16_t tss_selector = 0x28;
-    asm volatile ("ltr %0" :: "r"(tss_selector));
-    // Swap in the kernel data segments and reload CS (defined in reload.asm).
-    reload();
-}
-
-// Set the kernel stack each process should receive when entering ring 0.
-void tss_set_kernel_stack(uintptr_t rsp0) {
-    global_tss.rsp0 = rsp0;
-}
-
-extern void syscall_entry_stub();
 
 // Read a model-specific register selected in ECX.
 static inline uint64_t rdmsr(uint32_t msr) {
@@ -119,6 +56,40 @@ static inline void wrmsr(uint32_t msr, uint64_t value) {
                   "d"((uint32_t)(value >> 32)) : "memory");
 }
 
+// Build this CPU's GDT and TSS, load them, and point GS at its per-CPU data.
+void gdt_init(struct cpu *c) {
+    // Layout: null(0), kernel code/data(1,2), user data/code(3,4), TSS(5,6).
+    set_descriptor(c->gdt, 0, 0, 0, 0, 0);
+    set_descriptor(c->gdt, 1, 0, 0xFFFFFFFF, 0x9A, 0xA);
+    set_descriptor(c->gdt, 2, 0, 0xFFFFFFFF, 0x92, 0xC);
+    set_descriptor(c->gdt, 3, 0, 0xFFFFFFFF, 0xF2, 0xC);
+    set_descriptor(c->gdt, 4, 0, 0xFFFFFFFF, 0xFA, 0xA);
+
+    c->tss.iomap_base = sizeof(struct tss);
+    set_tss_descriptor(c->gdt, 5, (uint64_t)&c->tss, sizeof(struct tss) - 1, 0x89);
+
+    struct gdtr ptr = {
+        .limit = sizeof(c->gdt) - 1,
+        .base = (uint64_t)&c->gdt
+    };
+    asm volatile ("lgdt %0" :: "m"(ptr));
+    uint16_t tss_selector = 0x28;
+    asm volatile ("ltr %0" :: "r"(tss_selector));
+    reload();
+
+    // reload() zeroes the GS base, so set it afterwards.
+    c->self = c;
+    wrmsr(0xC0000101, (uint64_t)c); // GS_BASE
+    wrmsr(0xC0000102, 0);           // KERNEL_GS_BASE (user value)
+}
+
+// Set the kernel stack used on entry from ring 3 on this CPU.
+void tss_set_kernel_stack(uintptr_t rsp0) {
+    this_cpu()->tss.rsp0 = rsp0;
+}
+
+extern void syscall_entry_stub();
+
 // Turn on SYSCALL/SYSRET and wire LSTAR to the assembly entry stub.
 void syscall_setup() {
     // EFER.SCE enables SYSCALL; the other writes configure it below.
@@ -128,6 +99,6 @@ void syscall_setup() {
     wrmsr(0xC0000081, 0x0008000800000000ULL);
     // LSTAR: code address SYSCALL jumps to inside the kernel.
     wrmsr(0xC0000082, (uint64_t)&syscall_entry_stub);
-    // SFMASK: RFLAGS bits masked on entry; 0 leaves them untouched.
-    wrmsr(0xC0000084, 0);
+    // SFMASK: clear IF and DF on entry.
+    wrmsr(0xC0000084, 0x600);
 }

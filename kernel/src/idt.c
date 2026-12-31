@@ -81,6 +81,10 @@ void idt_set_descriptor(uint8_t vector, void* isr, uint8_t flags) {
 }
 
 // Load the IDT: 32 CPU exceptions plus hardware IRQs and int 0x80.
+void idt_load() {
+    __asm__ volatile ("lidt %0" : : "m"(idtr));
+}
+
 void idt_init() {
     idtr.base = (uintptr_t)&idt[0];
     idtr.limit = (uint16_t)(sizeof(idt_entry_t) * IDT_MAX_DESCRIPTORS - 1);
@@ -96,7 +100,7 @@ void idt_init() {
     idt_set_descriptor(0x23, mouse_stub, 0x8E);
     idt_set_descriptor(0x80, int128_handler, 0xEE);
 
-    __asm__ volatile ("lidt %0" : : "m"(idtr));
+    idt_load();
     print("IDT loaded");
 }
 

@@ -6,6 +6,7 @@
 #include <acpi.h>
 #include <logging/print.h>
 #include <apic.h>
+#include <cpu.h>
 
 #define APIC_ENABLE         0x800
 #define APIC_SVR            0xF0
@@ -106,7 +107,39 @@ void ioapic_unmask(uint8_t irq) {
     ioapic_write(IOAPICREDTBL(irq), low);
 }
 
-// Retire the legacy PIC, enable the LAPIC, and wire the timer through the IOAPIC
+// Measure how far the LAPIC timer counts in 10 ms, using PIT channel 2.
+// Keeps the default apic_count if the PIT never finishes.
+static void lapic_calibrate(void) {
+    apic_write(APIC_LVT_TIMER, 0x10000);          // masked
+    apic_write(APIC_TIMER_DIV, 0x3);
+
+    outb(0x61, (inb(0x61) & ~0x02) | 0x01);       // channel 2 gate on, speaker off
+    outb(0x43, 0xB0);                             // channel 2, one-shot
+    outb(0x42, 11932 & 0xFF);                     // 10 ms
+    outb(0x42, 11932 >> 8);
+    apic_write(APIC_TIMER_INIT, 0xFFFFFFFF);
+
+    uint32_t spins = 0;
+    while (!(inb(0x61) & 0x20)) {
+        if (++spins > 10000000) {
+            print("APIC timer calibration failed\n");
+            return;
+        }
+    }
+
+    apic_count = 0xFFFFFFFF - apic_read(APIC_TIMER_CUR);
+}
+
+// Enable this CPU's LAPIC and start its periodic timer on vector 0x20.
+void lapic_init_local() {
+    write_msr(0x1B, read_msr(0x1B) | APIC_ENABLE);
+    apic_write(APIC_SVR, apic_read(APIC_SVR) | 0x100 | 0xFF);
+    apic_write(APIC_TIMER_DIV, 0x3);
+    apic_write(APIC_LVT_TIMER, 0x20 | 0x20000);
+    apic_write(APIC_TIMER_INIT, apic_count);
+}
+
+// Retire the legacy PIC, start the LAPIC timer, and mask every IOAPIC line
 uint8_t apic_init() {
     // Mask all IRQs on the master (0x21) and slave (0xA1) PICs
     outb(0x21, 0xFF);
@@ -118,18 +151,9 @@ uint8_t apic_init() {
     paging_map_page(kernel_pml4, phys_to_virt(ioapic_addr), ioapic_addr,
                      PAGE_PRESENT | PAGE_WRITABLE | PAGE_DISABLE_CACHE);
 
-    // IA32_APIC_BASE (0x1B): bit 11 turns the local APIC on
-    uint64_t apic_base = read_msr(0x1B);
-    apic_base |= APIC_ENABLE;
-    write_msr(0x1B, apic_base);
-
-    // Spurious vector 0xFF plus bit 8 (enable) in the SVR
-    apic_write(APIC_SVR, apic_read(APIC_SVR) | 0x100 | 0xFF);
-
-    // Timer setup: divider 0x3 divides the bus clock by 16, LVT uses vector 0x20 in periodic mode (bit 17), then load the count
-    apic_write(APIC_TIMER_DIV, 0x3);
-    apic_write(APIC_LVT_TIMER, 0x20 | 0x20000);
-    apic_write(APIC_TIMER_INIT, apic_count);
+    lapic_init_local();   // enables the LAPIC
+    lapic_calibrate();
+    lapic_init_local();   // restarts the timer with the measured count
 
     uint32_t ioapic_ver = ioapic_read(0x01);
     // Bits 16-23 of the version register give the highest redirection entry index
@@ -141,17 +165,18 @@ uint8_t apic_init() {
         ioapic_write(IOAPICREDTBL(i), IOAPIC_MASKED);
     }
     
-    // Route legacy IRQ 0 (the timer) to vector 0x20 and unmask it
-    ioapic_set_entry(0, 0x20);
-    ioapic_unmask(0);
     print("APIC initialized\n");
     return 0;
 }
 
 // Periodic timer ISR: bump the tick counter, service timeouts, then reschedule
 void timer_handler() {
-    system_ticks++;
-    sched_check_timeouts();
+    // Count time on one CPU only, and before the lock so a holder sees it pass.
+    if (this_cpu()->id == 0)
+        system_ticks++;
     apic_eoi();
+    bkl_lock();
+    sched_check_timeouts();
     schedule();
+    bkl_unlock();
 }
